@@ -4,7 +4,7 @@ use anchor_spl::token::{self, Mint, Token, TokenAccount, TransferChecked};
 use crate::constants::STATE_SEED;
 use crate::error::ErrorCode;
 use crate::events::YieldDistributed;
-use crate::state::{enabled_recipient_count, RecipientType, RouterState};
+use crate::state::{enabled_recipient_count, RecipientConfig, RecipientType, RouterState};
 
 #[derive(Accounts)]
 pub struct DistributeYield<'info> {
@@ -78,17 +78,13 @@ pub fn distribute_yield_handler<'a, 'b, 'c, 'info>(
         let dest_acct   = &remaining[pair_idx * 2 + 1];
         pair_idx += 1;
 
-        require!(
-            balance_src.key() == recipient.balance_source,
-            ErrorCode::InvalidRecipientAccount
-        );
-        require!(
-            dest_acct.key() == recipient.destination,
-            ErrorCode::InvalidRecipientAccount
-        );
-        // balance_source is read-only; destination must be writable for the CPI transfer.
-        require!(!balance_src.is_writable, ErrorCode::InvalidRecipientAccount);
-        require!(dest_acct.is_writable,    ErrorCode::InvalidRecipientAccount);
+        validate_recipient_accounts(
+            recipient,
+            &balance_src.key(),
+            balance_src.is_writable,
+            &dest_acct.key(),
+            dest_acct.is_writable,
+        )?;
 
         let balance = read_balance(balance_src, &recipient.recipient_type, &yield_token_mint_key, recipient.staking_program_id)?;
         balances.push(balance);
@@ -159,6 +155,41 @@ pub fn distribute_yield_handler<'a, 'b, 'c, 'info>(
         total_distributed: ctx.accounts.state.total_distributed,
         amounts_per_recipient,
     });
+
+    Ok(())
+}
+
+/// Validate the [balance_source, destination] account pair supplied for one enabled recipient.
+///
+/// Both slots must carry the addresses recorded by add_recipient, and the destination must be
+/// writable so the CPI transfer can credit it.
+///
+/// The balance_source is required to be read-only only for StakingRewards, where it is a separate
+/// account (the staking program's state PDA) and must not be handed to the transfer. For
+/// LiquidStaking / External, add_recipient stores balance_source == destination, so both slots are
+/// the same account — and a transaction message keeps one entry per account key whose writable flag
+/// covers every reference to it, so that account is writable in the balance_source slot too.
+/// Requiring it to be read-only there can never be satisfied.
+pub(crate) fn validate_recipient_accounts(
+    recipient: &RecipientConfig,
+    balance_source: &Pubkey,
+    balance_source_is_writable: bool,
+    destination: &Pubkey,
+    destination_is_writable: bool,
+) -> Result<()> {
+    require!(
+        *balance_source == recipient.balance_source,
+        ErrorCode::InvalidRecipientAccount
+    );
+    require!(
+        *destination == recipient.destination,
+        ErrorCode::InvalidRecipientAccount
+    );
+    require!(destination_is_writable, ErrorCode::InvalidRecipientAccount);
+
+    if recipient.recipient_type == RecipientType::StakingRewards {
+        require!(!balance_source_is_writable, ErrorCode::InvalidRecipientAccount);
+    }
 
     Ok(())
 }
